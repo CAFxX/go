@@ -114,6 +114,12 @@ type Link struct {
 	datap  []loader.Sym
 	dynexp []loader.Sym
 
+	// packedData is the emitted SCS blob; packedOffsets maps original
+	// read-only symbols to offsets within it. These are resolved in address()
+	// after packedData has been assigned its final virtual address.
+	packedData    loader.Sym
+	packedOffsets map[loader.Sym]int64
+
 	// Elf symtab variables.
 	numelfsym int // starts at 0, 1 is reserved
 

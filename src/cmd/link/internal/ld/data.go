@@ -1894,15 +1894,14 @@ func (state *dodataState) assignDsymsToSection(sect *sym.Section, syms []loader.
 }
 
 func (state *dodataState) assignToSection(sect *sym.Section, symn sym.SymKind, forceType sym.SymKind) {
+	ldr := state.ctxt.loader
 	state.assignDsymsToSection(sect, state.data[symn], forceType, aligndatsize)
 	if symn == sym.SGOSTRING && state.packedData != 0 {
-		// The packed symbols are deliberately omitted from the output symbol
-		// list. Give them addresses within the emitted blob so that existing
-		// relocations can continue to target the original symbols.
-		dataBase := state.ctxt.loader.SymValue(state.packedData)
-		for s, off := range state.packedOffsets {
-			state.ctxt.loader.SetSymSect(s, sect)
-			state.ctxt.loader.SetSymValue(s, dataBase+off)
+		// Packed originals are omitted from the byte-emission list, but must
+		// retain their section until address() rebases them to the blob's
+		// final virtual address.
+		for s := range state.packedOffsets {
+			ldr.SetSymSect(s, sect)
 		}
 	}
 	state.checkdatsize(symn)
@@ -3202,6 +3201,16 @@ func (ctxt *Link) address() []*sym.Segment {
 		v := ldr.SymValue(s)
 		for sub := ldr.SubSym(s); sub != 0; sub = ldr.SubSym(sub) {
 			ldr.AddToSymValue(sub, v)
+		}
+	}
+
+	// Packed originals are not in ctxt.datap because their bytes are emitted
+	// by the single packed blob. Rebase their symbol values only after the
+	// blob has received its final virtual address above.
+	if ctxt.packedData != 0 {
+		dataBase := ldr.SymValue(ctxt.packedData)
+		for s, off := range ctxt.packedOffsets {
+			ldr.SetSymValue(s, dataBase+off)
 		}
 	}
 

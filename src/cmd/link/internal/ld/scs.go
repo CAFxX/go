@@ -6,15 +6,19 @@ package ld
 
 import (
 	"bytes"
+	"index/suffixarray"
 	"sort"
 
 	"cmd/link/internal/loader"
 	"cmd/link/internal/sym"
 )
 
-// scsContainmentBudget bounds the amount of work spent looking for strings
-// already contained anywhere in the current superstring.
-const scsContainmentBudget int64 = 64 << 20
+// scsContainmentIndexBudget bounds memory used by the suffix index for
+// finding strings already contained in longer immutable objects.
+const scsContainmentIndexBudget int64 = 8 << 20
+
+// scsMaxContainmentMatches limits work for highly repetitive byte strings.
+const scsMaxContainmentMatches = 128
 
 // scsPairBudget bounds the total input bytes examined while constructing the
 // pairwise-overlap graph. Above this budget we still pack every input, but use
@@ -77,9 +81,88 @@ func buildSCS(items []scsItem) ([]byte, map[loader.Sym]int64, int32) {
 		}
 	}
 
-	order := scsOrder(items)
-	data, offsets := materializeSCS(items, order)
+	// First eliminate objects already contained in longer objects. A single
+	// suffix-array index avoids repeatedly scanning the growing superstring
+	// for every short string. Items are length-sorted, so containers are
+	// always processed before the objects they contain.
+	independent, containers, innerOffsets := removeContainedSCSItems(items)
+	order := scsOrder(independent)
+	data, offsets := materializeSCS(independent, order)
+	for i, container := range containers {
+		if container >= 0 {
+			offsets[items[i].sym] = offsets[items[container].sym] + int64(innerOffsets[i])
+		}
+	}
 	return data, offsets, maxAlign
+}
+
+// scsRange identifies one original input in the concatenated suffix-index
+// corpus. Matches crossing item boundaries are never considered containment.
+type scsRange struct {
+	start, end int
+	item       int
+}
+
+// removeContainedSCSItems removes strings that occur wholly within a longer
+// input at an offset satisfying the contained symbol's alignment. It returns
+// independent inputs, and for each removed item the containing input and
+// interior offset. Containers always precede their children in items.
+func removeContainedSCSItems(items []scsItem) ([]scsItem, []int, []int) {
+	containers := make([]int, len(items))
+	innerOffsets := make([]int, len(items))
+	for i := range containers {
+		containers[i] = -1
+	}
+
+	var corpus []byte
+	var ranges []scsRange
+	for _, item := range items {
+		if len(item.data) == 0 || int64(len(corpus))+int64(len(item.data)) > scsContainmentIndexBudget {
+			continue
+		}
+		start := len(corpus)
+		corpus = append(corpus, item.data...)
+		ranges = append(ranges, scsRange{start: start, end: len(corpus), item: i})
+	}
+	if len(corpus) == 0 {
+		return items, containers, innerOffsets
+	}
+
+	index := suffixarray.New(corpus)
+	independent := make([]scsItem, 0, len(items))
+	for i, item := range items {
+		if len(item.data) == 0 {
+			independent = append(independent, item)
+			continue
+		}
+
+		align := int(item.align)
+		if align < 1 {
+			align = 1
+		}
+		for _, pos := range index.Lookup(item.data, scsMaxContainmentMatches) {
+			// Find the input whose corpus range contains the match start.
+			r := sort.Search(len(ranges), func(k int) bool { return ranges[k].end > pos })
+			if r == len(ranges) {
+				continue
+			}
+			match := ranges[r]
+			if pos < match.start || pos+len(item.data) > match.end || match.item >= i {
+				continue
+			}
+			inner := pos - match.start
+			if inner%align != 0 {
+				continue
+			}
+			containers[i] = match.item
+			innerOffsets[i] = inner
+			break
+		}
+		if containers[i] < 0 {
+			independent = append(independent, item)
+		}
+	}
+	return independent, containers, innerOffsets
 }
 
 // scsOrder builds paths from the strongest directed suffix/prefix overlaps.
@@ -223,7 +306,6 @@ func materializeSCS(items []scsItem, order []int) ([]byte, map[loader.Sym]int64)
 	offsets := make(map[loader.Sym]int64, len(items))
 	var data []byte
 	var prefix []int
-	containmentBudget := scsContainmentBudget
 
 	for _, idx := range order {
 		item := items[idx]
@@ -234,17 +316,6 @@ func materializeSCS(items []scsItem, order []int) ([]byte, map[loader.Sym]int64)
 		align := int(item.align)
 		if align < 1 {
 			align = 1
-		}
-
-		// Prefer any aligned occurrence, not just one at the end of the
-		// current blob. This handles both ordinary deduplication and strings
-		// that are proper substrings of longer strings.
-		if len(data) != 0 && int64(len(data)) <= containmentBudget {
-			containmentBudget -= int64(len(data))
-			if off := findSCSAligned(data, item.data, align); off >= 0 {
-				offsets[item.sym] = int64(off)
-				continue
-			}
 		}
 
 		overlap, nextPrefix := suffixPrefixOverlap(data, item.data, align, prefix)
@@ -263,43 +334,7 @@ func materializeSCS(items []scsItem, order []int) ([]byte, map[loader.Sym]int64)
 		data = append(data, item.data[overlap:]...)
 	}
 
-	// A later item can contain an earlier item at an aligned interior offset.
-	// Recheck the finished blob so the earlier symbol can point into that
-	// occurrence instead of retaining a redundant copy.
-	containmentBudget = scsContainmentBudget
-	for _, item := range items {
-		if len(item.data) == 0 || int64(len(data)) > containmentBudget {
-			continue
-		}
-		containmentBudget -= int64(len(data))
-		if off := findSCSAligned(data, item.data, int(item.align)); off >= 0 {
-			offsets[item.sym] = int64(off)
-		}
-	}
 	return data, offsets
-}
-
-// findSCSAligned reports an occurrence of needle in haystack whose start
-// satisfies align. It returns -1 when no such occurrence exists.
-func findSCSAligned(haystack, needle []byte, align int) int {
-	if align < 1 {
-		align = 1
-	}
-	if len(needle) > len(haystack) {
-		return -1
-	}
-	for start := 0; start <= len(haystack)-len(needle); {
-		rel := bytes.Index(haystack[start:], needle)
-		if rel < 0 {
-			return -1
-		}
-		off := start + rel
-		if off%align == 0 {
-			return off
-		}
-		start = off + 1
-	}
-	return -1
 }
 
 // suffixPrefixOverlap returns the longest suffix of dst that is also a
@@ -473,4 +508,6 @@ func (state *dodataState) packReadOnlyData() {
 	state.data[sym.SGOSTRING] = append(state.data[sym.SGOSTRING], packed.Sym())
 	state.packedData = packed.Sym()
 	state.packedOffsets = offsets
+	state.ctxt.packedData = packed.Sym()
+	state.ctxt.packedOffsets = offsets
 }

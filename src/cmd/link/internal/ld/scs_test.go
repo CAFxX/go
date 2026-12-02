@@ -37,6 +37,20 @@ func TestBuildSCSOverlapAndContainment(t *testing.T) {
 	}
 }
 
+func TestBuildSCSContainmentHonorsAlignment(t *testing.T) {
+	items := []scsItem{
+		{sym: loader.Sym(1), name: "container", data: []byte("xabcdefgh"), align: 1},
+		{sym: loader.Sym(2), name: "unaligned child", data: []byte("abc"), align: 4},
+	}
+	got, offsets, _ := buildSCS(items)
+	if offsets[loader.Sym(2)] != 12 {
+		t.Fatalf("unaligned contained item offset = %d, want 12", offsets[loader.Sym(2)])
+	}
+	if len(got) != 15 || !bytes.Equal(got[12:], []byte("abc")) {
+		t.Fatalf("buildSCS() = %q, want aligned copy at offset 12", got)
+	}
+}
+
 func TestBuildSCSFindsReverseOverlapOrder(t *testing.T) {
 	items := []scsItem{
 		{sym: loader.Sym(1), name: "suffix", data: []byte("abc"), align: 1},
@@ -110,8 +124,15 @@ func TestBuildSCSHonorsAlignment(t *testing.T) {
 			if maxAlign != 4 {
 				t.Fatalf("max alignment = %d, want 4", maxAlign)
 			}
-			if tt.name == "unaligned overlap is rejected" && offsets[loader.Sym(2)] != 8 {
-				t.Fatalf("unaligned-overlap item offset = %d, want 8", offsets[loader.Sym(2)])
+			switch tt.name {
+			case "unaligned overlap is rejected":
+				if offsets[loader.Sym(2)] != 8 {
+					t.Fatalf("unaligned-overlap item offset = %d, want 8", offsets[loader.Sym(2)])
+				}
+			case "aligned overlap is retained":
+				if offsets[loader.Sym(2)] != 8 || string(got) != "abcdefghDEFGxyz" {
+					t.Fatalf("aligned overlap not retained: offset %d, data %q", offsets[loader.Sym(2)], got)
+				}
 			}
 		})
 	}
