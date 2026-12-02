@@ -156,6 +156,14 @@ func removeContainedSCSItems(items []scsItem) ([]scsItem, []int, []int) {
 			if inner%align != 0 {
 				continue
 			}
+			// The containing symbol's start must also preserve the child's
+			// alignment. It is not enough for the interior offset alone to
+			// be aligned, since the container may itself be placed at a
+			// weaker alignment within the packed blob.
+			containerAlign := int(items[match.item].align)
+			if containerAlign < align || containerAlign%align != 0 {
+				continue
+			}
 			containers[i] = match.item
 			innerOffsets[i] = inner
 			break

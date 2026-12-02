@@ -51,6 +51,21 @@ func TestBuildSCSFindsOverlapsWithLargeInputSet(t *testing.T) {
 	}
 }
 
+func TestBuildSCSContainmentAccountsForContainerAlignment(t *testing.T) {
+	items := []scsItem{
+		{sym: loader.Sym(1), name: "prefix", data: []byte("ax"), align: 1},
+		{sym: loader.Sym(2), name: "container", data: []byte("xAAAabc"), align: 1},
+		{sym: loader.Sym(3), name: "child", data: []byte("abc"), align: 4},
+	}
+	got, offsets, _ := buildSCS(items)
+	if offsets[loader.Sym(3)] != 8 || offsets[loader.Sym(3)]%4 != 0 {
+		t.Fatalf("contained child offset = %d, want aligned offset 8", offsets[loader.Sym(3)])
+	}
+	if !bytes.Equal(got[8:], []byte("abc")) {
+		t.Fatalf("child bytes at offset 8 = %q, want %q (whole blob %q)", got[8:], []byte("abc"), got)
+	}
+}
+
 func TestBuildSCSContainmentHonorsAlignment(t *testing.T) {
 	items := []scsItem{
 		{sym: loader.Sym(1), name: "container", data: []byte("xabcdefgh"), align: 1},
