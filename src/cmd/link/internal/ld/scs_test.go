@@ -37,6 +37,20 @@ func TestBuildSCSOverlapAndContainment(t *testing.T) {
 	}
 }
 
+func TestBuildSCSFindsOverlapsWithLargeInputSet(t *testing.T) {
+	items := make([]scsItem, 2500)
+	items[0] = scsItem{sym: loader.Sym(1), name: "suffix", data: []byte("abc"), align: 1}
+	items[1] = scsItem{sym: loader.Sym(2), name: "prefix", data: []byte("zab"), align: 1}
+
+	order := scsOrder(items)
+	if len(order) != len(items) {
+		t.Fatalf("scsOrder() returned %d items, want %d", len(order), len(items))
+	}
+	if order[0] != 1 || order[1] != 0 {
+		t.Fatalf("scsOrder() did not retain the best overlap in a large input set: first entries %v", order[:2])
+	}
+}
+
 func TestBuildSCSContainmentHonorsAlignment(t *testing.T) {
 	items := []scsItem{
 		{sym: loader.Sym(1), name: "container", data: []byte("xabcdefgh"), align: 1},

@@ -25,8 +25,9 @@ const scsMaxContainmentMatches = 128
 // a cheaper deterministic ordering rather than doing quadratic work.
 const scsPairBudget int64 = 64 << 20
 
-// scsMaxPairwiseItems bounds the quadratic overlap graph construction.
-const scsMaxPairwiseItems = 2048
+// scsMaxPairwiseWindow bounds the number of nearby candidates considered
+// on either side of an item when building the overlap graph.
+const scsMaxPairwiseWindow = 64
 
 // scsMaxEdgesPerItem bounds the overlap graph size. Keeping a few alternatives
 // per source is enough for the greedy path construction while avoiding a dense
@@ -176,7 +177,25 @@ func scsOrder(items []scsItem) []int {
 		}
 		return []int{0}
 	}
-	if n > scsMaxPairwiseItems {
+	// Bound pairwise overlap work for large input sets by considering a
+	// deterministic neighborhood in the size/content-sorted item list.
+	// This still finds useful overlaps in large binaries instead of disabling
+	// SCS entirely once the number of strings crosses a fixed threshold.
+	var totalSize int64
+	for _, item := range items {
+		totalSize += int64(len(item.data))
+	}
+	window := n - 1
+	if window > scsMaxPairwiseWindow {
+		window = scsMaxPairwiseWindow
+	}
+	if totalSize > 0 {
+		budgetWindow := int(scsPairBudget / (4 * totalSize))
+		if budgetWindow < window {
+			window = budgetWindow
+		}
+	}
+	if window < 1 {
 		return identityOrder(n)
 	}
 
@@ -186,7 +205,15 @@ func scsOrder(items []scsItem) []int {
 	tooExpensive := false
 	for i := range items {
 		best := make([]scsEdge, 0, scsMaxEdgesPerItem)
-		for j := range items {
+		jStart := i - window
+		if jStart < 0 {
+			jStart = 0
+		}
+		jEnd := i + window + 1
+		if jEnd > n {
+			jEnd = n
+		}
+		for j := jStart; j < jEnd; j++ {
 			if i == j || len(items[i].data) == 0 || len(items[j].data) == 0 {
 				continue
 			}
