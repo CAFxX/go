@@ -116,7 +116,7 @@ func removeContainedSCSItems(items []scsItem) ([]scsItem, []int, []int) {
 
 	var corpus []byte
 	var ranges []scsRange
-	for _, item := range items {
+	for i, item := range items {
 		if len(item.data) == 0 || int64(len(corpus))+int64(len(item.data)) > scsContainmentIndexBudget {
 			continue
 		}
