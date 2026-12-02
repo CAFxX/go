@@ -49,7 +49,8 @@ type scsEdge struct {
 // buildSCS constructs a deterministic greedy common superstring for items.
 // Exact shortest common superstring is NP-hard. This uses a greedy maximum-
 // overlap path heuristic, followed by alignment-aware materialization. The
-// pairwise graph is bounded; large inputs use a deterministic size ordering.
+// pairwise graph is bounded by a candidate window and work budget;
+// large inputs still receive deterministic overlap searches.
 //
 // Every returned offset is aligned for its corresponding item. The result
 // includes any padding required to preserve symbol alignment.
