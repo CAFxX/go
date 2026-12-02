@@ -1,0 +1,152 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ld
+
+import (
+	"bytes"
+	"testing"
+
+	"cmd/link/internal/loader"
+)
+
+func TestBuildSCSOverlapAndContainment(t *testing.T) {
+	items := []scsItem{
+		{sym: loader.Sym(1), name: "base", data: []byte("abcdefghi"), align: 1},
+		{sym: loader.Sym(2), name: "overlap", data: []byte("ghijkl"), align: 1},
+		{sym: loader.Sym(3), name: "inside", data: []byte("defg"), align: 1},
+		{sym: loader.Sym(4), name: "duplicate", data: []byte("defg"), align: 1},
+	}
+
+	got, offsets, _ := buildSCS(items)
+	if string(got) != "abcdefghijkl" {
+		t.Fatalf("buildSCS() = %q, want %q", got, "abcdefghijkl")
+	}
+	for _, item := range items {
+		off := offsets[item.sym]
+		if off < 0 || off+int64(len(item.data)) > int64(len(got)) {
+			t.Fatalf("%q has out-of-range offset %d", item.name, off)
+		}
+		if !bytes.Equal(got[off:off+int64(len(item.data))], item.data) {
+			t.Fatalf("%q not preserved at offset %d in %q", item.name, off, got)
+		}
+	}
+	if offsets[loader.Sym(3)] != offsets[loader.Sym(4)] {
+		t.Fatalf("contained duplicates have different offsets: %d and %d", offsets[loader.Sym(3)], offsets[loader.Sym(4)])
+	}
+}
+
+func TestBuildSCSFindsReverseOverlapOrder(t *testing.T) {
+	items := []scsItem{
+		{sym: loader.Sym(1), name: "suffix", data: []byte("abc"), align: 1},
+		{sym: loader.Sym(2), name: "prefix", data: []byte("zab"), align: 1},
+	}
+	got, offsets, _ := buildSCS(items)
+	if string(got) != "zabc" {
+		t.Fatalf("buildSCS() = %q, want %q", got, "zabc")
+	}
+	for _, item := range items {
+		off := offsets[item.sym]
+		if !bytes.Equal(got[off:off+int64(len(item.data))], item.data) {
+			t.Fatalf("%q not preserved at offset %d in %q", item.name, off, got)
+		}
+	}
+}
+
+func TestBuildSCSAvoidsOverlapCycles(t *testing.T) {
+	items := []scsItem{
+		{sym: loader.Sym(1), name: "a", data: []byte("abc"), align: 1},
+		{sym: loader.Sym(2), name: "b", data: []byte("bca"), align: 1},
+		{sym: loader.Sym(3), name: "c", data: []byte("cab"), align: 1},
+	}
+	got, offsets, _ := buildSCS(items)
+	for _, item := range items {
+		off := offsets[item.sym]
+		if off < 0 || off+int64(len(item.data)) > int64(len(got)) ||
+			!bytes.Equal(got[off:off+int64(len(item.data))], item.data) {
+			t.Fatalf("%q not preserved at offset %d in %q", item.name, off, got)
+		}
+	}
+	if len(got) > 5 {
+		t.Fatalf("buildSCS() = %q (length %d), want at most 5 bytes", got, len(got))
+	}
+}
+
+func TestBuildSCSHonorsAlignment(t *testing.T) {
+	tests := []struct {
+		name  string
+		items []scsItem
+	}{
+		{
+			name: "unaligned overlap is rejected",
+			items: []scsItem{
+				{sym: loader.Sym(1), name: "base", data: []byte("abcdefgh"), align: 1},
+				{sym: loader.Sym(2), name: "next", data: []byte("fghXYZ"), align: 4},
+			},
+		},
+		{
+			name: "aligned overlap is retained",
+			items: []scsItem{
+				{sym: loader.Sym(1), name: "base", data: []byte("abcdefghDEFG"), align: 1},
+				{sym: loader.Sym(2), name: "next", data: []byte("DEFGxyz"), align: 4},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, offsets, maxAlign := buildSCS(tt.items)
+			for _, item := range tt.items {
+				off := offsets[item.sym]
+				align := int64(item.align)
+				if off%align != 0 {
+					t.Fatalf("%q offset %d is not aligned to %d", item.name, off, align)
+				}
+				if !bytes.Equal(got[off:off+int64(len(item.data))], item.data) {
+					t.Fatalf("%q not preserved at offset %d in %q", item.name, off, got)
+				}
+			}
+			if maxAlign != 4 {
+				t.Fatalf("max alignment = %d, want 4", maxAlign)
+			}
+			if tt.name == "unaligned overlap is rejected" && offsets[loader.Sym(2)] != 8 {
+				t.Fatalf("unaligned-overlap item offset = %d, want 8", offsets[loader.Sym(2)])
+			}
+		})
+	}
+}
+
+func TestBuildSCSDenseInputIsDeterministic(t *testing.T) {
+	first := []scsItem{
+		{sym: loader.Sym(1), name: "a", data: []byte("one-two-three"), align: 1},
+		{sym: loader.Sym(2), name: "b", data: []byte("three-four"), align: 1},
+		{sym: loader.Sym(3), name: "c", data: []byte("four-five"), align: 1},
+	}
+	second := []scsItem{first[2], first[0], first[1]}
+
+	got1, offsets1, _ := buildSCS(first)
+	got2, offsets2, _ := buildSCS(second)
+	if !bytes.Equal(got1, got2) {
+		t.Fatalf("buildSCS() depends on input order: %q != %q", got1, got2)
+	}
+	for s, off := range offsets1 {
+		if offsets2[s] != off {
+			t.Fatalf("offset for symbol %d depends on input order: %d != %d", s, offsets2[s], off)
+		}
+	}
+}
+
+func TestBuildSCSPreservesEmptyItems(t *testing.T) {
+	items := []scsItem{
+		{sym: loader.Sym(1), name: "empty", data: nil, align: 1},
+		{sym: loader.Sym(2), name: "value", data: []byte("value"), align: 1},
+	}
+	got, offsets, _ := buildSCS(items)
+	if string(got) != "value" {
+		t.Fatalf("buildSCS() = %q, want %q", got, "value")
+	}
+	if offsets[loader.Sym(1)] != 0 {
+		t.Fatalf("empty item offset = %d, want 0", offsets[loader.Sym(1)])
+	}
+}

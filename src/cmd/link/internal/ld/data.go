@@ -1274,6 +1274,8 @@ func addstrdata(arch *sys.Arch, l *loader.Loader, name, value string) {
 
 	p := fmt.Sprintf("%s.str", name)
 	sbld := l.CreateSymForUpdate(p, 0)
+	// This is private backing storage for the variable's string value.
+	sbld.SetLocal(true)
 	sbld.Addstring(value)
 	sbld.SetType(sym.SRODATA)
 
@@ -1625,6 +1627,11 @@ type dodataState struct {
 	symGroupType []sym.SymKind
 	// Current data size so far.
 	datsize int64
+
+	// packedData is a single SCS-packed read-only byte blob. packedOffsets
+	// maps the original symbols to offsets within that blob.
+	packedData    loader.Sym
+	packedOffsets map[loader.Sym]int64
 }
 
 // A note on symType/setSymType below:
@@ -1716,6 +1723,10 @@ func (ctxt *Link) dodata(symGroupType []sym.SymKind) {
 
 	// Move any RO data with relocations to a separate section.
 	state.makeRelroForSharedLib(ctxt)
+
+	// Pack immutable byte data after relro classification, so symbols with
+	// relocations and all writable data retain their existing layout.
+	state.packReadOnlyData()
 
 	// Set alignment for the symbol with the largest known index,
 	// so as to trigger allocation of the loader's internal
@@ -1884,6 +1895,16 @@ func (state *dodataState) assignDsymsToSection(sect *sym.Section, syms []loader.
 
 func (state *dodataState) assignToSection(sect *sym.Section, symn sym.SymKind, forceType sym.SymKind) {
 	state.assignDsymsToSection(sect, state.data[symn], forceType, aligndatsize)
+	if symn == sym.SGOSTRING && state.packedData != 0 {
+		// The packed symbols are deliberately omitted from the output symbol
+		// list. Give them addresses within the emitted blob so that existing
+		// relocations can continue to target the original symbols.
+		dataBase := state.ctxt.loader.SymValue(state.packedData)
+		for s, off := range state.packedOffsets {
+			state.ctxt.loader.SetSymSect(s, sect)
+			state.ctxt.loader.SetSymValue(s, dataBase+off)
+		}
+	}
 	state.checkdatsize(symn)
 }
 
@@ -2412,10 +2433,22 @@ func (state *dodataState) dodataSect(ctxt *Link, symn sym.SymKind, syms []loader
 
 	sortFn := func(i, j int) bool {
 		si, sj := sl[i].sym, sl[j].sym
-		isz, jsz := sl[i].sz, sl[j].sz
 		if ret, matched := sortHeadTail(si, sj); matched {
 			return ret
 		}
+		if symn == sym.SGOSTRING && si != sj {
+			// Keep the zero-sized carrier first and the SCS blob immediately
+			// after it. This makes the carrier the base for every packed
+			// symbol and avoids padding before the blob.
+			carrier := CarrierSymByType[sym.SGOSTRING].Sym
+			if si == carrier || sj == carrier {
+				return si == carrier
+			}
+			if si == state.packedData || sj == state.packedData {
+				return si == state.packedData
+			}
+		}
+		isz, jsz := sl[i].sz, sl[j].sz
 		if sortBySize {
 			switch {
 			// put zerobase right after all the zero-sized symbols,
