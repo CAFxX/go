@@ -32,6 +32,7 @@ const scsPairBudget int64 = 64 << 20
 // per-symbol data cutoff. Materialization builds a second byte buffer, so its
 // temporary memory use must be bounded independently of the SCS search.
 const scsMaxPackSize int64 = 16 << 20
+const scsMaxMaterializedSize int64 = 32 << 20
 const scsMaxItems = 1 << 16
 const scsMaxRelocs = 1 << 19
 
@@ -118,6 +119,23 @@ func (state *dodataState) isSCSArrayInitializer(s loader.Sym) bool {
 type scsEdge struct {
 	from, to int
 	overlap  int
+}
+
+// scsFitsMaterializationBudget bounds the pessimistic output size before
+// building a packed copy. Each item can require up to align-1 padding bytes.
+func scsFitsMaterializationBudget(items []scsItem) bool {
+	var worstCase int64
+	for _, item := range items {
+		align := int64(item.align)
+		if align < 1 {
+			align = 1
+		}
+		worstCase += int64(len(item.data)) + align - 1
+		if worstCase > scsMaxMaterializedSize {
+			return false
+		}
+	}
+	return true
 }
 
 // buildSCS constructs a deterministic greedy common superstring for items.
@@ -690,7 +708,7 @@ func (state *dodataState) packSCSGroup(packType sym.SymKind, name string, source
 	for _, item := range items {
 		originalSize += int64(len(item.data))
 	}
-	if originalSize > scsMaxPackSize {
+	if originalSize > scsMaxPackSize || !scsFitsMaterializationBudget(items) {
 		return
 	}
 
