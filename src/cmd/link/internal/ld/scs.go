@@ -9,6 +9,7 @@ import (
 	"cmd/internal/objabi"
 	"index/suffixarray"
 	"sort"
+	"strings"
 
 	"cmd/link/internal/loader"
 	"cmd/link/internal/sym"
@@ -83,6 +84,19 @@ func scsRelocLess(a, b scsReloc) bool {
 		return !a.weak
 	}
 	return a.variant < b.variant
+}
+
+// isSCSLinkerString identifies private string payloads synthesized by the
+// linker. Unlike arbitrary local SRODATA, these are consumed as string data,
+// so sharing identical or overlapping bytes does not merge addressable objects.
+func isSCSLinkerString(name string) bool {
+	return strings.HasSuffix(name, ".str") ||
+		name == "go:link.thispluginpath" ||
+		name == "go:link.thismodulename" ||
+		strings.HasPrefix(name, "go:link.pkgname.") ||
+		strings.HasPrefix(name, "go:link.pkglinkhash.") ||
+		strings.HasPrefix(name, "go:link.libname.") ||
+		strings.HasPrefix(name, "go:link.linkhash.")
 }
 
 type scsEdge struct {
@@ -820,13 +834,20 @@ func (state *dodataState) packReadOnlyData() {
 		}
 	}
 	for _, s := range state.data[sym.SRODATA] {
-		if ldr.OuterSym(s) == 0 && ldr.SubSym(s) == 0 &&
-			(ldr.IsFileLocal(s) || ldr.AttrLocal(s)) && !ldr.IsFromAssembly(s) {
-			if ldr.Relocs(s).Count() == 0 {
-				addItem(&stringItems, stringCandidates, s, &stringSize, &stringRelocs, &stringTooLarge)
-			} else {
-				addItem(&relocItems, relocCandidates, s, &relocSize, &relocRelocs, &relocTooLarge)
-			}
+		if ldr.OuterSym(s) != 0 || ldr.SubSym(s) != 0 ||
+			(!ldr.IsFileLocal(s) && !ldr.AttrLocal(s)) || ldr.IsFromAssembly(s) {
+			continue
+		}
+		hasRelocs := ldr.Relocs(s).Count() != 0
+		// The compiler marks static composite initializers content-addressable.
+		// Private linker-generated string backing storage is also safe to pool.
+		if !ldr.IsContentHashed(s) && (hasRelocs || !isSCSLinkerString(ldr.SymName(s))) {
+			continue
+		}
+		if hasRelocs {
+			addItem(&relocItems, relocCandidates, s, &relocSize, &relocRelocs, &relocTooLarge)
+		} else {
+			addItem(&stringItems, stringCandidates, s, &stringSize, &stringRelocs, &stringTooLarge)
 		}
 	}
 	if !stringTooLarge && stringCarrier != 0 {
