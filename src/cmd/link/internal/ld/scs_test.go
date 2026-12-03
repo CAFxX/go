@@ -387,3 +387,20 @@ func TestSCSMaterializationBudget(t *testing.T) {
 		t.Fatal("large worst-case alignment padding unexpectedly fits materialization budget")
 	}
 }
+
+
+func TestSCSRelocsPositionIndependent(t *testing.T) {
+	if !scsRelocsPositionIndependent([]scsReloc{
+		{off: 0, size: 8, typ: objabi.R_ADDR, sym: loader.Sym(1)},
+		{off: 8, size: 0, typ: objabi.R_USEFIELD, sym: loader.Sym(2)},
+	}) {
+		t.Fatal("absolute address relocation with informational marker was rejected")
+	}
+	for _, typ := range []objabi.RelocType{objabi.R_PCREL, objabi.R_CALL, objabi.R_PCRELDBL} {
+		if scsRelocsPositionIndependent([]scsReloc{
+			{off: 0, size: 4, typ: typ, sym: loader.Sym(1)},
+		}) {
+			t.Errorf("place-dependent relocation %s was accepted", typ)
+		}
+	}
+}
