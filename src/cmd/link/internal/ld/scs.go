@@ -88,6 +88,18 @@ func scsRelocLess(a, b scsReloc) bool {
 	return a.variant < b.variant
 }
 
+// scsRelocsPositionIndependent allows only absolute address relocations in
+// packed initializers. Place-dependent relocations (for example R_PCREL) can
+// change their value when two source symbols are assigned the same bytes.
+func scsRelocsPositionIndependent(relocs []scsReloc) bool {
+	for _, reloc := range relocs {
+		if reloc.size != 0 && reloc.typ != objabi.R_ADDR {
+			return false
+		}
+	}
+	return true
+}
+
 // isSCSLinkerString identifies private string payloads synthesized by the
 // linker. Unlike arbitrary local SRODATA, these are consumed as string data,
 // so sharing identical or overlapping bytes does not merge addressable objects.
@@ -846,7 +858,7 @@ func (state *dodataState) packReadOnlyData() {
 			return scsItem{}, false
 		}
 		item, ok := state.makeSCSItem(s)
-		if !ok {
+		if !ok || !scsRelocsPositionIndependent(item.relocs) {
 			return scsItem{}, false
 		}
 		*total += int64(len(item.data))
