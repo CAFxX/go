@@ -26,6 +26,12 @@ const scsMaxContainmentMatches = 128
 // a cheaper deterministic ordering rather than doing quadratic work.
 const scsPairBudget int64 = 64 << 20
 
+// Keep optional packing attempts substantially below the linker's general
+// per-symbol data cutoff. Materialization builds a second byte buffer, so its
+// temporary memory use must be bounded independently of the SCS search.
+const scsMaxPackSize int64 = 16 << 20
+const scsMaxItems = 1 << 16
+
 // scsMaxPairwiseWindow bounds the number of nearby candidates considered
 // on either side of an item when building the overlap graph.
 const scsMaxPairwiseWindow = 64
@@ -566,7 +572,7 @@ func scsRelocsMatchAt(dstRelocs, srcRelocs []scsReloc, dstStart, srcStart, size 
 func (state *dodataState) makeSCSItem(s loader.Sym) (scsItem, bool) {
 	ldr := state.ctxt.loader
 	size := ldr.SymSize(s)
-	if size <= 0 || size > cutoff || uint64(size) > uint64(^uint(0)>>1) {
+	if size <= 0 || size > scsMaxPackSize || uint64(size) > uint64(^uint(0)>>1) {
 		return scsItem{}, false
 	}
 	data := ldr.Data(s)
@@ -615,14 +621,14 @@ func (state *dodataState) makeSCSItem(s loader.Sym) (scsItem, bool) {
 // blob of packType. Relocations are moved to the blob with adjusted offsets;
 // relocation variants and weak flags are preserved.
 func (state *dodataState) packSCSGroup(packType sym.SymKind, name string, sourceTypes []sym.SymKind, items []scsItem, candidates map[loader.Sym]bool, carrier loader.Sym, attachSRODATA bool) {
-	if len(items) < 2 {
+	if len(items) < 2 || len(items) > scsMaxItems {
 		return
 	}
 	var originalSize int64
 	for _, item := range items {
 		originalSize += int64(len(item.data))
 	}
-	if originalSize > cutoff {
+	if originalSize > scsMaxPackSize {
 		return
 	}
 
@@ -634,10 +640,6 @@ func (state *dodataState) packSCSGroup(packType sym.SymKind, name string, source
 	}
 
 	ldr := state.ctxt.loader
-	if existing := ldr.Lookup(name, 0); existing != 0 && ldr.SymType(existing) != sym.Sxxx {
-		state.ctxt.Errorf(existing, "duplicate symbol name for linker SCS data: %s", name)
-		return
-	}
 	if attachSRODATA {
 		if carrier == 0 {
 			return
@@ -668,7 +670,9 @@ func (state *dodataState) packSCSGroup(packType sym.SymKind, name string, source
 		state.data[sourceType] = kept
 	}
 
-	packed := ldr.CreateSymForUpdate(name, 0)
+	// Use a unique static symbol rather than a version-zero name lookup. SCS
+	// is an optional optimization and must not collide with user symbols.
+	packed := ldr.MakeSymbolBuilder(name)
 	packed.SetLocal(true)
 	packed.SetType(packType)
 	packed.SetSize(int64(len(data)))
@@ -743,11 +747,15 @@ func (state *dodataState) packReadOnlyData() {
 		if *tooLarge {
 			return scsItem{}, false
 		}
-		size := ldr.SymSize(s)
-		if size <= 0 || size > cutoff {
+		if len(*items) >= scsMaxItems {
+			*tooLarge = true
 			return scsItem{}, false
 		}
-		if size > cutoff-*total {
+		size := ldr.SymSize(s)
+		if size <= 0 || size > scsMaxPackSize {
+			return scsItem{}, false
+		}
+		if size > scsMaxPackSize-*total {
 			*tooLarge = true
 			return scsItem{}, false
 		}
