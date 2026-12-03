@@ -1611,6 +1611,24 @@ func (state *dodataState) makeRelroForSharedLib(target *Link) {
 
 	state.data[sym.SRODATA] = ro
 	state.data[sym.SRODATARELRO] = relro
+
+	// Relocation-bearing SRODATA may have been packed before dynreloc. Move
+	// its alias map alongside the packed blob, which is now in the RELRO class.
+	if offsets := state.packedOffsets[sym.SRODATA]; len(offsets) != 0 {
+		relroOffsets := state.packedOffsets[sym.SRODATARELRO]
+		if relroOffsets == nil {
+			relroOffsets = make(map[loader.Sym]int64, len(offsets))
+		}
+		for s, off := range offsets {
+			relroOffsets[s] = off
+		}
+		state.packedOffsets[sym.SRODATARELRO] = relroOffsets
+		delete(state.packedOffsets, sym.SRODATA)
+	}
+	if packed := state.packedData[sym.SRODATA]; packed != 0 {
+		state.packedData[sym.SRODATARELRO] = packed
+		delete(state.packedData, sym.SRODATA)
+	}
 }
 
 // dodataState holds bits of state information needed by dodata() and the
@@ -1628,10 +1646,10 @@ type dodataState struct {
 	// Current data size so far.
 	datsize int64
 
-	// packedData is a single SCS-packed read-only byte blob. packedOffsets
-	// maps the original symbols to offsets within that blob.
-	packedData    loader.Sym
-	packedOffsets map[loader.Sym]int64
+	// packedData and packedOffsets are keyed by the symbol class emitted
+	// by each SCS pool. Original symbols remain addressable aliases.
+	packedData    map[sym.SymKind]loader.Sym
+	packedOffsets map[sym.SymKind]map[loader.Sym]int64
 }
 
 // A note on symType/setSymType below:
@@ -1715,18 +1733,25 @@ func (ctxt *Link) dodata(symGroupType []sym.SymKind) {
 	// dynamic relocations. These will grow the relocation
 	// symbol, which is itself data.
 	//
-	// On darwin, we need the symbol table numbers for dynreloc.
+	// Pack immutable data before dynamic relocation generation. This ensures
+	// dynamic relocation records describe the packed blob's actual offsets
+	// rather than the pre-packed symbols. Relocation-bearing data remains
+	// SRODATA until dynreloc has processed it.
+	state.packReadOnlyData()
+
+	// On darwin, we need the symbol table numbers for dynreloc. Do this after
+	// packing so the symbol ordering observes the final set of symbols.
 	if ctxt.HeadType == objabi.Hdarwin {
 		machosymorder(ctxt)
 	}
+
+	// Record dynamic relocations before assigning addresses. These may add
+	// further linker-generated data symbols to the data buckets.
 	state.dynreloc(ctxt)
 
-	// Move any RO data with relocations to a separate section.
+	// Move relocation-bearing read-only data to RELRO after architecture-
+	// specific dynamic relocation processing, which expects SRODATA symbols.
 	state.makeRelroForSharedLib(ctxt)
-
-	// Pack immutable byte data after relro classification, so symbols with
-	// relocations and all writable data retain their existing layout.
-	state.packReadOnlyData()
 
 	// Set alignment for the symbol with the largest known index,
 	// so as to trigger allocation of the loader's internal
@@ -1896,11 +1921,11 @@ func (state *dodataState) assignDsymsToSection(sect *sym.Section, syms []loader.
 func (state *dodataState) assignToSection(sect *sym.Section, symn sym.SymKind, forceType sym.SymKind) {
 	ldr := state.ctxt.loader
 	state.assignDsymsToSection(sect, state.data[symn], forceType, aligndatsize)
-	if symn == sym.SGOSTRING && state.packedData != 0 {
+	if offsets := state.packedOffsets[symn]; len(offsets) != 0 {
 		// Packed originals are omitted from the byte-emission list, but must
 		// retain their section until address() rebases them to the blob's
 		// final virtual address.
-		for s := range state.packedOffsets {
+		for s := range offsets {
 			ldr.SetSymSect(s, sect)
 		}
 	}
@@ -2435,16 +2460,17 @@ func (state *dodataState) dodataSect(ctxt *Link, symn sym.SymKind, syms []loader
 		if ret, matched := sortHeadTail(si, sj); matched {
 			return ret
 		}
-		if symn == sym.SGOSTRING && si != sj {
+		if (symn == sym.SGOSTRING || symn == sym.SGCBITS) && si != sj {
 			// Keep the zero-sized carrier first and the SCS blob immediately
 			// after it. This makes the carrier the base for every packed
 			// symbol and avoids padding before the blob.
-			carrier := CarrierSymByType[sym.SGOSTRING].Sym
-			if si == carrier || sj == carrier {
+			carrier := CarrierSymByType[symn].Sym
+			if carrier != 0 && (si == carrier || sj == carrier) {
 				return si == carrier
 			}
-			if si == state.packedData || sj == state.packedData {
-				return si == state.packedData
+			packedData := state.packedData[symn]
+			if packedData != 0 && (si == packedData || sj == packedData) {
+				return si == packedData
 			}
 		}
 		isz, jsz := sl[i].sz, sl[j].sz
@@ -3205,13 +3231,10 @@ func (ctxt *Link) address() []*sym.Segment {
 	}
 
 	// Packed originals are not in ctxt.datap because their bytes are emitted
-	// by the single packed blob. Rebase their symbol values only after the
-	// blob has received its final virtual address above.
-	if ctxt.packedData != 0 {
-		dataBase := ldr.SymValue(ctxt.packedData)
-		for s, off := range ctxt.packedOffsets {
-			ldr.SetSymValue(s, dataBase+off)
-		}
+	// by their packed blobs. Rebase their symbol values only after the blobs
+	// have received their final virtual addresses above.
+	for s, loc := range ctxt.packedOffsets {
+		ldr.SetSymValue(s, ldr.SymValue(loc.blob)+loc.offset)
 	}
 
 	for _, si := range dwarfp {
