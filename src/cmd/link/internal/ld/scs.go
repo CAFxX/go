@@ -875,7 +875,7 @@ func (state *dodataState) packReadOnlyData() {
 	relocItems := make([]scsItem, 0, len(state.data[sym.SRODATA]))
 	relocCandidates := make(map[loader.Sym]bool)
 	for _, s := range state.data[sym.SGOSTRING] {
-		if s != stringCarrier && ldr.OuterSym(s) == stringCarrier {
+		if s != stringCarrier && ldr.OuterSym(s) == stringCarrier && ldr.Relocs(s).Count() == 0 {
 			addItem(&stringItems, stringCandidates, s, &stringSize, &stringRelocs, &stringTooLarge)
 		}
 	}
