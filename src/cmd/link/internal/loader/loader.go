@@ -349,8 +349,9 @@ func NewLoader(flags uint32, reporter *ErrorReporter) *Loader {
 		attrCgoExportDynamic: make(map[Sym]struct{}),
 		attrCgoExportStatic:  make(map[Sym]struct{}),
 		deferReturnTramp:     make(map[Sym]bool),
-		contentHashed:        make(map[Sym]bool),
-		extStaticSyms:        make(map[nameVer]Sym),
+		contentHashed:       make(map[Sym]bool),
+		contentAddressable: make(map[Sym]bool),
+		extStaticSyms:       make(map[nameVer]Sym),
 		builtinSyms:          make([]Sym, nbuiltin),
 		flags:                flags,
 		errorReporter:        reporter,
@@ -2702,9 +2703,6 @@ func (l *Loader) cloneToExternal(symIdx Sym) *extSymPayload {
 		l.contentHashed[symIdx] = true
 	}
 	if r.IsContentAddressable(li) {
-		if l.contentAddressable == nil {
-			l.contentAddressable = make(map[Sym]bool)
-		}
 		l.contentAddressable[symIdx] = true
 	}
 
@@ -2725,12 +2723,10 @@ func (l *Loader) CopySym(src, dst Sym) {
 		panic("src is not external") //l.cloneToExternal(src)
 	}
 	l.payloads[l.extIndex(dst)] = l.payloads[l.extIndex(src)]
-	if l.contentAddressable != nil {
-		if l.contentAddressable[src] {
-			l.contentAddressable[dst] = true
-		} else {
-			delete(l.contentAddressable, dst)
-		}
+	if l.contentAddressable[src] {
+		l.contentAddressable[dst] = true
+	} else {
+		delete(l.contentAddressable, dst)
 	}
 	l.SetSymPkg(dst, l.SymPkg(src))
 	// TODO: other attributes?
