@@ -438,6 +438,7 @@ func materializeSCS(items []scsItem, order []int) ([]byte, map[loader.Sym]int64,
 		// Relocations wholly inside the overlap are already represented by
 		// identical expressions in the packed prefix. Append only the
 		// relocations belonging to the newly emitted suffix.
+		firstNewReloc := len(relocs)
 		for _, reloc := range item.relocs {
 			if overlap > 0 && (int(reloc.off) < overlap ||
 				(reloc.size == 0 && int(reloc.off) == overlap)) {
@@ -446,10 +447,21 @@ func materializeSCS(items []scsItem, order []int) ([]byte, map[loader.Sym]int64,
 			reloc.off += int32(itemStart)
 			relocs = append(relocs, reloc)
 		}
+		// New relocations are at or after the previous blob end. Re-sort only
+		// the appended suffix and any existing records at its first offset.
+		// This preserves full relocation-expression order for subsequent
+		// binary-searched overlap checks without sorting the entire table for
+		// every item.
+		if len(relocs) > firstNewReloc {
+			firstOff := relocs[firstNewReloc].off
+			mergeStart := sort.Search(firstNewReloc, func(i int) bool {
+				return relocs[i].off >= firstOff
+			})
+			sort.Slice(relocs[mergeStart:], func(i, j int) bool {
+				return scsRelocLess(relocs[mergeStart+i], relocs[mergeStart+j])
+			})
+		}
 	}
-	sort.Slice(relocs, func(i, j int) bool {
-		return scsRelocLess(relocs[i], relocs[j])
-	})
 	return data, offsets, relocs
 }
 
@@ -519,17 +531,29 @@ func suffixPrefixOverlapWithRelocs(dst, src []byte, align int, prefix []int, dst
 // relocations at end are included because they are part of symbol identity.
 // The input slice is sorted by scsRelocLess.
 func nextSCSReloc(relocs []scsReloc, index *int, start, end int) (scsReloc, bool, bool) {
+	// Relocation widths are uint8, so no relocation beginning more than
+	// 255 bytes before start can intersect the range. Relocs are sorted by
+	// offset before matching.
+	if *index == 0 && len(relocs) != 0 {
+		minStart := start - 255
+		*index = sort.Search(len(relocs), func(i int) bool {
+			return int(relocs[i].off) >= minStart
+		})
+	}
 	for *index < len(relocs) {
 		reloc := relocs[*index]
 		*index = *index + 1
 		off := int(reloc.off)
+		if off > end || (reloc.size != 0 && off >= end) {
+			return scsReloc{}, false, true
+		}
 		if reloc.size == 0 {
-			if off < start || off > end {
+			if off < start {
 				continue
 			}
 		} else {
 			relocEnd := off + int(reloc.size)
-			if off >= end || relocEnd <= start {
+			if relocEnd <= start {
 				continue
 			}
 			if off < start || relocEnd > end {
