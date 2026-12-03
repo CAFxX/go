@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"cmd/internal/objabi"
 	"index/suffixarray"
+	"internal/abi"
 	"sort"
 	"strings"
 
@@ -97,6 +98,21 @@ func isSCSLinkerString(name string) bool {
 		strings.HasPrefix(name, "go:link.pkglinkhash.") ||
 		strings.HasPrefix(name, "go:link.libname.") ||
 		strings.HasPrefix(name, "go:link.linkhash.")
+}
+
+// isSCSArrayInitializer reports whether s is a compiler-marked, read-only
+// array initializer. Slice literal backing stores have array types as well.
+func (state *dodataState) isSCSArrayInitializer(s loader.Sym) bool {
+	ldr := state.ctxt.loader
+	typ := ldr.SymGoType(s)
+	if typ == 0 {
+		return false
+	}
+	data := ldr.Data(typ)
+	if len(data) < 2*state.ctxt.Arch.PtrSize+8 {
+		return false
+	}
+	return decodetypeKind(state.ctxt.Arch, data) == abi.Array
 }
 
 type scsEdge struct {
@@ -839,9 +855,11 @@ func (state *dodataState) packReadOnlyData() {
 			continue
 		}
 		hasRelocs := ldr.Relocs(s).Count() != 0
-		// The compiler marks static composite initializers content-addressable.
-		// Private linker-generated string backing storage is also safe to pool.
-		if !ldr.IsContentAddressable(s) && (hasRelocs || !isSCSLinkerString(ldr.SymName(s))) {
+		// The compiler marks static array initializers content-addressable.
+		// Restrict this pool to arrays (including slice-literal backing stores);
+		// private linker-generated strings are admitted separately.
+		isArrayInit := ldr.IsContentAddressable(s) && state.isSCSArrayInitializer(s)
+		if !isArrayInit && (hasRelocs || !isSCSLinkerString(ldr.SymName(s))) {
 			continue
 		}
 		if hasRelocs {
