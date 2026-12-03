@@ -371,3 +371,19 @@ func TestIsSCSLinkerString(t *testing.T) {
 		})
 	}
 }
+
+
+func TestSCSMaterializationBudget(t *testing.T) {
+	if !scsFitsMaterializationBudget([]scsItem{
+		{data: []byte("first"), align: 8},
+		{data: []byte("second"), align: 16},
+	}) {
+		t.Fatal("small aligned input unexpectedly exceeds materialization budget")
+	}
+	if scsFitsMaterializationBudget([]scsItem{
+		{data: []byte("first"), align: 16 << 20},
+		{data: []byte("second"), align: 16 << 20},
+	}) {
+		t.Fatal("large worst-case alignment padding unexpectedly fits materialization budget")
+	}
+}
