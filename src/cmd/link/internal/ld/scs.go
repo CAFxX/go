@@ -6,6 +6,7 @@ package ld
 
 import (
 	"bytes"
+	"cmd/internal/objabi"
 	"index/suffixarray"
 	"sort"
 
@@ -35,10 +36,46 @@ const scsMaxPairwiseWindow = 64
 const scsMaxEdgesPerItem = 8
 
 type scsItem struct {
-	sym   loader.Sym
-	name  string
-	data  []byte
-	align int32
+	sym    loader.Sym
+	name   string
+	data   []byte
+	align  int32
+	relocs []scsReloc
+}
+
+// scsReloc is the complete semantic identity of a relocation as it
+// participates in SCS overlap decisions. The offset is relative to the
+// containing item (or packed blob).
+type scsReloc struct {
+	off     int32
+	size    uint8
+	typ     objabi.RelocType
+	add     int64
+	sym     loader.Sym
+	weak    bool
+	variant sym.RelocVariant
+}
+
+func scsRelocLess(a, b scsReloc) bool {
+	if a.off != b.off {
+		return a.off < b.off
+	}
+	if a.size != b.size {
+		return a.size < b.size
+	}
+	if a.typ != b.typ {
+		return a.typ < b.typ
+	}
+	if a.add != b.add {
+		return a.add < b.add
+	}
+	if a.sym != b.sym {
+		return a.sym < b.sym
+	}
+	if a.weak != b.weak {
+		return !a.weak
+	}
+	return a.variant < b.variant
 }
 
 type scsEdge struct {
@@ -55,7 +92,18 @@ type scsEdge struct {
 // Every returned offset is aligned for its corresponding item. The result
 // includes any padding required to preserve symbol alignment.
 func buildSCS(items []scsItem) ([]byte, map[loader.Sym]int64, int32) {
+	data, offsets, maxAlign, _ := buildSCSWithRelocs(items)
+	return data, offsets, maxAlign
+}
+
+func buildSCSWithRelocs(items []scsItem) ([]byte, map[loader.Sym]int64, int32, []scsReloc) {
 	items = append([]scsItem(nil), items...)
+	for i := range items {
+		items[i].relocs = append([]scsReloc(nil), items[i].relocs...)
+		sort.Slice(items[i].relocs, func(a, b int) bool {
+			return scsRelocLess(items[i].relocs[a], items[i].relocs[b])
+		})
+	}
 	sort.Slice(items, func(i, j int) bool {
 		a, b := items[i], items[j]
 		if len(a.data) != len(b.data) {
@@ -89,13 +137,13 @@ func buildSCS(items []scsItem) ([]byte, map[loader.Sym]int64, int32) {
 	// always processed before the objects they contain.
 	independent, containers, innerOffsets := removeContainedSCSItems(items)
 	order := scsOrder(independent)
-	data, offsets := materializeSCS(independent, order)
+	data, offsets, relocs := materializeSCS(independent, order)
 	for i, container := range containers {
 		if container >= 0 {
 			offsets[items[i].sym] = offsets[items[container].sym] + int64(innerOffsets[i])
 		}
 	}
-	return data, offsets, maxAlign
+	return data, offsets, maxAlign, relocs
 }
 
 // scsRange identifies one original input in the concatenated suffix-index
@@ -162,6 +210,12 @@ func removeContainedSCSItems(items []scsItem) ([]scsItem, []int, []int) {
 			// weaker alignment within the packed blob.
 			containerAlign := int(items[match.item].align)
 			if containerAlign < align || containerAlign%align != 0 {
+				continue
+			}
+			// Byte containment is insufficient for relocated data. Every
+			// relocation touching the child range must be wholly contained
+			// and have the same relocation expression in both symbols.
+			if !scsRelocsMatchAt(items[match.item].relocs, items[i].relocs, inner, 0, len(item.data)) {
 				continue
 			}
 			containers[i] = match.item
@@ -231,7 +285,9 @@ func scsOrder(items []scsItem) []int {
 				tooExpensive = true
 				break
 			}
-			overlap, nextPrefix := suffixPrefixOverlap(items[i].data, items[j].data, 1, prefix)
+			overlap, nextPrefix := suffixPrefixOverlapWithRelocs(
+				items[i].data, items[j].data, 1, prefix,
+				items[i].relocs, items[j].relocs)
 			prefix = nextPrefix
 			if overlap == 0 {
 				continue
@@ -338,9 +394,10 @@ func identityOrder(n int) []int {
 
 // materializeSCS appends items in the supplied order, preserving each item's
 // alignment and reusing any aligned occurrence already present in the blob.
-func materializeSCS(items []scsItem, order []int) ([]byte, map[loader.Sym]int64) {
+func materializeSCS(items []scsItem, order []int) ([]byte, map[loader.Sym]int64, []scsReloc) {
 	offsets := make(map[loader.Sym]int64, len(items))
 	var data []byte
+	var relocs []scsReloc
 	var prefix []int
 
 	for _, idx := range order {
@@ -354,29 +411,53 @@ func materializeSCS(items []scsItem, order []int) ([]byte, map[loader.Sym]int64)
 			align = 1
 		}
 
-		overlap, nextPrefix := suffixPrefixOverlap(data, item.data, align, prefix)
+		overlap, nextPrefix := suffixPrefixOverlapWithRelocs(
+			data, item.data, align, prefix, relocs, item.relocs)
 		prefix = nextPrefix
+		var itemStart int
 		if overlap == 0 {
 			padding := (align - len(data)%align) % align
 			if padding != 0 {
 				data = append(data, make([]byte, padding)...)
 			}
-			offsets[item.sym] = int64(len(data))
+			itemStart = len(data)
+			offsets[item.sym] = int64(itemStart)
 			data = append(data, item.data...)
-			continue
+		} else {
+			itemStart = len(data) - overlap
+			offsets[item.sym] = int64(itemStart)
+			data = append(data, item.data[overlap:]...)
 		}
 
-		offsets[item.sym] = int64(len(data) - overlap)
-		data = append(data, item.data[overlap:]...)
+		// Relocations wholly inside the overlap are already represented by
+		// identical expressions in the packed prefix. Append only the
+		// relocations belonging to the newly emitted suffix.
+		for _, reloc := range item.relocs {
+			if overlap > 0 && (int(reloc.off) < overlap ||
+				(reloc.size == 0 && int(reloc.off) == overlap)) {
+				continue
+			}
+			reloc.off += int32(itemStart)
+			relocs = append(relocs, reloc)
+		}
 	}
-
-	return data, offsets
+	sort.Slice(relocs, func(i, j int) bool {
+		return scsRelocLess(relocs[i], relocs[j])
+	})
+	return data, offsets, relocs
 }
 
 // suffixPrefixOverlap returns the longest suffix of dst that is also a
 // prefix of src, constrained so the corresponding src start is aligned.
 // prefix is reused between calls to avoid one allocation per comparison.
 func suffixPrefixOverlap(dst, src []byte, align int, prefix []int) (int, []int) {
+	return suffixPrefixOverlapWithRelocs(dst, src, align, prefix, nil, nil)
+}
+
+// suffixPrefixOverlapWithRelocs is suffixPrefixOverlap with relocation-aware
+// matching. Relocations in the shared region must be complete and identical;
+// a relocation that straddles either boundary prevents that overlap.
+func suffixPrefixOverlapWithRelocs(dst, src []byte, align int, prefix []int, dstRelocs, srcRelocs []scsReloc) (int, []int) {
 	dstLen := len(dst)
 	if dstLen == 0 || len(src) == 0 {
 		return 0, prefix
@@ -414,7 +495,8 @@ func suffixPrefixOverlap(dst, src []byte, align int, prefix []int) (int, []int) 
 		}
 	}
 	for j > 0 {
-		if (dstLen-j)%align == 0 {
+		start := dstLen - j
+		if start%align == 0 && scsRelocsMatchAt(dstRelocs, srcRelocs, start, 0, j) {
 			return j, prefix
 		}
 		j = prefix[j-1]
@@ -422,128 +504,311 @@ func suffixPrefixOverlap(dst, src []byte, align int, prefix []int) (int, []int) 
 	return 0, prefix
 }
 
-// packReadOnlyData replaces eligible immutable byte symbols with one
-// SCS-packed blob. Writable data (including []byte and mutable array
-// initializers) is intentionally excluded: overlapping those objects would
-// introduce observable aliasing.
-func (state *dodataState) packReadOnlyData() {
-	ldr := state.ctxt.loader
-	carrier := CarrierSymByType[sym.SGOSTRING].Sym
-	if carrier == 0 {
-		return
+// scsRelocsMatchAt reports whether relocation expressions intersecting
+// [dstStart, dstStart+size) and [srcStart, srcStart+size) are equivalent.
+// Relocation fields may not be partially overlapped. Zero-width marker
+// relocations are matched by their position and all their metadata.
+// nextSCSReloc returns the next relocation intersecting [start, end).
+// Non-marker relocations must be wholly contained in the range. Marker
+// relocations at end are included because they are part of symbol identity.
+// The input slice is sorted by scsRelocLess.
+func nextSCSReloc(relocs []scsReloc, index *int, start, end int) (scsReloc, bool, bool) {
+	for *index < len(relocs) {
+		reloc := relocs[*index]
+		*index = *index + 1
+		off := int(reloc.off)
+		if reloc.size == 0 {
+			if off < start || off > end {
+				continue
+			}
+		} else {
+			relocEnd := off + int(reloc.size)
+			if off >= end || relocEnd <= start {
+				continue
+			}
+			if off < start || relocEnd > end {
+				return scsReloc{}, false, false
+			}
+		}
+		return reloc, true, true
 	}
+	return scsReloc{}, false, true
+}
 
-	const packedDataName = "go:link.scsdata"
-	if existing := ldr.Lookup(packedDataName, 0); existing != 0 && ldr.SymType(existing) != sym.Sxxx {
-		state.ctxt.Errorf(existing, "duplicate symbol name for linker SCS data: %s", packedDataName)
-		return
-	}
-
-	items := make([]scsItem, 0, len(state.data[sym.SGOSTRING])+len(state.data[sym.SRODATA]))
-	candidates := make(map[loader.Sym]bool)
-	var originalSize int64
-	add := func(s loader.Sym) bool {
-		size := ldr.SymSize(s)
-		if size <= 0 || size > cutoff || ldr.Relocs(s).Count() != 0 {
-			return false
-		}
-		data := ldr.Data(s)
-		if len(data) == 0 || int64(len(data)) != size {
-			return false
-		}
-		align := symalign(ldr, s)
-		if align < 1 {
-			align = 1
-		}
-		items = append(items, scsItem{
-			sym:   s,
-			name:  ldr.SymName(s),
-			data:  data,
-			align: align,
-		})
-		candidates[s] = true
-		originalSize += int64(len(data))
+// scsRelocsMatchAt reports whether relocation expressions intersecting
+// [dstStart, dstStart+size) and [srcStart, srcStart+size) are equivalent.
+// Relocation fields may not be partially overlapped.
+func scsRelocsMatchAt(dstRelocs, srcRelocs []scsReloc, dstStart, srcStart, size int) bool {
+	if len(dstRelocs) == 0 && len(srcRelocs) == 0 {
 		return true
 	}
-
-	// All compiler-emitted string symbols are already children of the
-	// go:string.* carrier. Their data is immutable and has no relocations.
-	for _, s := range state.data[sym.SGOSTRING] {
-		if s != carrier && ldr.OuterSym(s) == carrier {
-			add(s)
+	dstIndex, srcIndex := 0, 0
+	dstEnd, srcEnd := dstStart+size, srcStart+size
+	for {
+		dst, haveDst, validDst := nextSCSReloc(dstRelocs, &dstIndex, dstStart, dstEnd)
+		src, haveSrc, validSrc := nextSCSReloc(srcRelocs, &srcIndex, srcStart, srcEnd)
+		if !validDst || !validSrc || haveDst != haveSrc {
+			return false
+		}
+		if !haveDst {
+			return true
+		}
+		if dst.off-int32(dstStart) != src.off-int32(srcStart) ||
+			dst.size != src.size || dst.typ != src.typ || dst.add != src.add ||
+			dst.sym != src.sym || dst.weak != src.weak || dst.variant != src.variant {
+			return false
 		}
 	}
-
-	// Also consider local, relocation-free SRODATA. These include
-	// read-only array initializers and linker-created strings. Keep assembly
-	// symbols out of the pool, and never absorb externally visible or
-	// writable symbols into the string carrier.
-	for _, s := range state.data[sym.SRODATA] {
-		if ldr.OuterSym(s) == 0 && ldr.SubSym(s) == 0 &&
-			(ldr.IsFileLocal(s) || ldr.AttrLocal(s)) && !ldr.IsFromAssembly(s) {
-			add(s)
-		}
+}
+// makeSCSItem snapshots the complete contents and relocation expressions of a
+// symbol. Missing trailing data bytes are zero-filled, as they are when the
+// linker emits the original symbol.
+func (state *dodataState) makeSCSItem(s loader.Sym) (scsItem, bool) {
+	ldr := state.ctxt.loader
+	size := ldr.SymSize(s)
+	if size <= 0 || size > cutoff || uint64(size) > uint64(^uint(0)>>1) {
+		return scsItem{}, false
+	}
+	data := ldr.Data(s)
+	relocs := ldr.Relocs(s)
+	if int64(len(data)) > size || (len(data) == 0 && relocs.Count() == 0) {
+		return scsItem{}, false
+	}
+	fullData := data
+	if int64(len(data)) < size {
+		fullData = make([]byte, int(size))
+		copy(fullData, data)
 	}
 
-	if len(items) < 2 || originalSize > cutoff {
+	item := scsItem{
+		sym:   s,
+		name:  ldr.SymName(s),
+		data:  fullData,
+		align: symalign(ldr, s),
+	}
+	if item.align < 1 {
+		item.align = 1
+	}
+	for i := 0; i < relocs.Count(); i++ {
+		r := relocs.At(i)
+		off := int64(r.Off())
+		if off < 0 || off > size || off+int64(r.Siz()) > size {
+			return scsItem{}, false
+		}
+		item.relocs = append(item.relocs, scsReloc{
+			off:     r.Off(),
+			size:    r.Siz(),
+			typ:     r.Type(),
+			add:     r.Add(),
+			sym:     r.Sym(),
+			weak:    r.Weak(),
+			variant: ldr.RelocVariant(s, i),
+		})
+	}
+	sort.Slice(item.relocs, func(i, j int) bool {
+		return scsRelocLess(item.relocs[i], item.relocs[j])
+	})
+	return item, true
+}
+
+// packSCSGroup packs eligible immutable symbols from sourceTypes into one
+// blob of packType. Relocations are moved to the blob with adjusted offsets;
+// relocation variants and weak flags are preserved.
+func (state *dodataState) packSCSGroup(packType sym.SymKind, name string, sourceTypes []sym.SymKind, items []scsItem, candidates map[loader.Sym]bool, carrier loader.Sym, attachSRODATA bool) {
+	if len(items) < 2 {
 		return
 	}
-	data, offsets, maxAlign := buildSCS(items)
+	var originalSize int64
+	for _, item := range items {
+		originalSize += int64(len(item.data))
+	}
+	if originalSize > cutoff {
+		return
+	}
+
+	data, offsets, maxAlign, relocs := buildSCSWithRelocs(items)
 	// Avoid replacing the original symbols when the SCS does not reduce
 	// payload size enough to cover one alignment boundary.
 	if int64(len(data))+int64(maxAlign-1) >= originalSize {
 		return
 	}
 
-	// Only mutate the symbol lists after confirming that packing is useful.
-	keptStrings := state.data[sym.SGOSTRING][:0]
-	for _, s := range state.data[sym.SGOSTRING] {
-		if !candidates[s] {
-			keptStrings = append(keptStrings, s)
+	ldr := state.ctxt.loader
+	if existing := ldr.Lookup(name, 0); existing != 0 && ldr.SymType(existing) != sym.Sxxx {
+		state.ctxt.Errorf(existing, "duplicate symbol name for linker SCS data: %s", name)
+		return
+	}
+	if attachSRODATA {
+		if carrier == 0 {
+			return
+		}
+		for s := range candidates {
+			if state.symType(s) == sym.SRODATA {
+				state.setSymType(s, packType)
+				ldr.SetCarrierSym(s, carrier)
+				// External linkers may still need local aliases when
+				// resolving object-file relocations. Internal linking can
+				// omit these now that their addresses are carried by the blob.
+				if !state.ctxt.IsExternal() {
+					ldr.SetAttrNotInSymbolTable(s, true)
+				}
+			}
 		}
 	}
-	state.data[sym.SGOSTRING] = keptStrings
 
-	keptROData := state.data[sym.SRODATA][:0]
-	for _, s := range state.data[sym.SRODATA] {
-		if candidates[s] {
-			state.setSymType(s, sym.SGOSTRING)
-			ldr.SetCarrierSym(s, carrier)
-			ldr.SetAttrNotInSymbolTable(s, true)
-			continue
+	// Remove original payloads from their emission lists. The original symbols
+	// remain as addressable aliases into the packed blob.
+	for _, sourceType := range sourceTypes {
+		kept := state.data[sourceType][:0]
+		for _, s := range state.data[sourceType] {
+			if !candidates[s] {
+				kept = append(kept, s)
+			}
 		}
-		keptROData = append(keptROData, s)
+		state.data[sourceType] = kept
 	}
-	state.data[sym.SRODATA] = keptROData
 
-	packed := ldr.CreateSymForUpdate(packedDataName, 0)
+	packed := ldr.CreateSymForUpdate(name, 0)
 	packed.SetLocal(true)
-	packed.SetType(sym.SGOSTRING)
+	packed.SetType(packType)
 	packed.SetSize(int64(len(data)))
 	packed.SetData(data)
 	packed.SetAlign(maxAlign)
-	ldr.SetAttrNotInSymbolTable(packed.Sym(), true)
-	ldr.SetAttrReachable(packed.Sym(), true)
+	packed.SetNotInSymbolTable(true)
 	ldr.SetAttrOnList(packed.Sym(), true)
+	ldr.SetAttrReachable(packed.Sym(), true)
 
-	// The carrier may not have been reachable before read-only arrays were
-	// attached to it (for example, in a binary with no string literals).
-	ldr.SetAttrReachable(carrier, true)
-	foundCarrier := false
-	for _, s := range state.data[sym.SGOSTRING] {
-		if s == carrier {
-			foundCarrier = true
-			break
+	if len(relocs) != 0 {
+		blobRelocs := packed.AddRelocs(len(relocs))
+		for i, reloc := range relocs {
+			r := blobRelocs.At(i)
+			typ := reloc.typ
+			if reloc.weak {
+				typ |= objabi.R_WEAK
+			}
+			r.SetType(typ)
+			r.SetOff(reloc.off)
+			r.SetSiz(reloc.size)
+			r.SetAdd(reloc.add)
+			r.SetSym(reloc.sym)
+			ldr.SetRelocVariant(packed.Sym(), i, reloc.variant)
 		}
 	}
-	if !foundCarrier {
-		ldr.SetAttrOnList(carrier, true)
-		state.data[sym.SGOSTRING] = append(state.data[sym.SGOSTRING], carrier)
+
+	if state.packedData == nil {
+		state.packedData = make(map[sym.SymKind]loader.Sym)
+	}
+	if state.packedOffsets == nil {
+		state.packedOffsets = make(map[sym.SymKind]map[loader.Sym]int64)
+	}
+	state.packedData[packType] = packed.Sym()
+	state.packedOffsets[packType] = offsets
+	if state.ctxt.packedOffsets == nil {
+		state.ctxt.packedOffsets = make(map[loader.Sym]packedDataLocation)
+	}
+	for original, offset := range offsets {
+		state.ctxt.packedOffsets[original] = packedDataLocation{blob: packed.Sym(), offset: offset}
 	}
 
-	state.data[sym.SGOSTRING] = append(state.data[sym.SGOSTRING], packed.Sym())
-	state.packedData = packed.Sym()
-	state.packedOffsets = offsets
-	state.ctxt.packedData = packed.Sym()
-	state.ctxt.packedOffsets = offsets
+	if carrier != 0 {
+		ldr.SetAttrReachable(carrier, true)
+		foundCarrier := false
+		for _, s := range state.data[packType] {
+			if s == carrier {
+				foundCarrier = true
+				break
+			}
+		}
+		if !foundCarrier {
+			ldr.SetAttrOnList(carrier, true)
+			state.data[packType] = append(state.data[packType], carrier)
+		}
+	}
+
+	state.data[packType] = append(state.data[packType], packed.Sym())
+}
+
+// packReadOnlyData applies SCS independently to read-only data classes.
+// Relocation-bearing SRODATA remains SRODATA until dynreloc has processed it;
+// makeRelroForSharedLib subsequently moves the packed blob into RELRO.
+func (state *dodataState) packReadOnlyData() {
+	ldr := state.ctxt.loader
+
+	// Keep collection bounded as well as the later overlap search: a binary
+	// can contain many individually-small symbols whose combined contents
+	// would be too expensive to snapshot for SCS.
+	var stringSize, relocSize, gcSize int64
+	var stringTooLarge, relocTooLarge, gcTooLarge bool
+	addItem := func(items *[]scsItem, candidates map[loader.Sym]bool, s loader.Sym, total *int64, tooLarge *bool) (scsItem, bool) {
+		if *tooLarge {
+			return scsItem{}, false
+		}
+		size := ldr.SymSize(s)
+		if size <= 0 || size > cutoff {
+			return scsItem{}, false
+		}
+		if size > cutoff-*total {
+			*tooLarge = true
+			return scsItem{}, false
+		}
+		item, ok := state.makeSCSItem(s)
+		if !ok {
+			return scsItem{}, false
+		}
+		*total += int64(len(item.data))
+		*items = append(*items, item)
+		candidates[s] = true
+		return item, true
+	}
+
+	// Strings and relocation-free SRODATA can share the normal .rodata pool.
+	stringCarrier := CarrierSymByType[sym.SGOSTRING].Sym
+	stringItems := make([]scsItem, 0, len(state.data[sym.SGOSTRING])+len(state.data[sym.SRODATA]))
+	stringCandidates := make(map[loader.Sym]bool)
+	relocItems := make([]scsItem, 0, len(state.data[sym.SRODATA]))
+	relocCandidates := make(map[loader.Sym]bool)
+	for _, s := range state.data[sym.SGOSTRING] {
+		if s != stringCarrier && ldr.OuterSym(s) == stringCarrier {
+			addItem(&stringItems, stringCandidates, s, &stringSize, &stringTooLarge)
+		}
+	}
+	for _, s := range state.data[sym.SRODATA] {
+		if ldr.OuterSym(s) == 0 && ldr.SubSym(s) == 0 &&
+			(ldr.IsFileLocal(s) || ldr.AttrLocal(s)) && !ldr.IsFromAssembly(s) {
+			if ldr.Relocs(s).Count() == 0 {
+				addItem(&stringItems, stringCandidates, s, &stringSize, &stringTooLarge)
+			} else {
+				addItem(&relocItems, relocCandidates, s, &relocSize, &relocTooLarge)
+			}
+		}
+	}
+	if !stringTooLarge && stringCarrier != 0 {
+		state.packSCSGroup(sym.SGOSTRING, "go:link.scsdata", []sym.SymKind{sym.SGOSTRING, sym.SRODATA},
+			stringItems, stringCandidates, stringCarrier, true)
+	}
+
+	// Keep pointer-containing initializers in the SRODATA class while
+	// dynreloc processes them. The RELRO classifier will move this one packed
+	// symbol (and its relocated aliases) into SRODATARELRO afterwards.
+	if !relocTooLarge {
+		state.packSCSGroup(sym.SRODATA, "go:link.scsdata.reloc", []sym.SymKind{sym.SRODATA},
+			relocItems, relocCandidates, 0, false)
+	}
+
+	// GC bitmap symbols are immutable and can benefit from ordinary
+	// byte-level SCS. Keep a distinct pool so the runtime's GC-data section
+	// accounting and type classification remain unchanged.
+	gcCarrier := CarrierSymByType[sym.SGCBITS].Sym
+	gcItems := make([]scsItem, 0, len(state.data[sym.SGCBITS]))
+	gcCandidates := make(map[loader.Sym]bool)
+	for _, s := range state.data[sym.SGCBITS] {
+		if gcCarrier != 0 && s != gcCarrier && ldr.OuterSym(s) == gcCarrier &&
+			!ldr.IsFromAssembly(s) && ldr.Relocs(s).Count() == 0 {
+			addItem(&gcItems, gcCandidates, s, &gcSize, &gcTooLarge)
+		}
+	}
+	if !gcTooLarge && gcCarrier != 0 {
+		state.packSCSGroup(sym.SGCBITS, "go:link.scsdata.gcbits", []sym.SymKind{sym.SGCBITS},
+			gcItems, gcCandidates, gcCarrier, false)
+	}
 }
