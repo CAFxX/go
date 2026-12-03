@@ -463,3 +463,35 @@ func TestOuterSub(t *testing.T) {
 		t.Errorf("expected %d in sub list got %d", 5, count)
 	}
 }
+
+
+func TestOReaderIsContentAddressable(t *testing.T) {
+	r := oReader{ndef: 10, nhashed64def: 2, nhasheddef: 3}
+	for _, tc := range []struct {
+		index uint32
+		want  bool
+	}{
+		{index: 9, want: false},
+		{index: 10, want: true}, // first short-hash definition
+		{index: 11, want: true}, // last short-hash definition
+		{index: 12, want: true}, // first full-hash definition
+		{index: 14, want: true}, // last full-hash definition
+		{index: 15, want: false},
+	} {
+		if got := r.IsContentAddressable(tc.index); got != tc.want {
+			t.Errorf("IsContentAddressable(%d) = %v, want %v", tc.index, got, tc.want)
+		}
+	}
+}
+
+func TestLoaderIsContentAddressableExternal(t *testing.T) {
+	ldr := mkLoader()
+	s := ldr.CreateExtSym("content-addressable", 0)
+	if ldr.IsContentAddressable(s) {
+		t.Fatal("new external symbol unexpectedly content-addressable")
+	}
+	ldr.contentAddressable = map[Sym]bool{s: true}
+	if !ldr.IsContentAddressable(s) {
+		t.Fatal("external content-addressable symbol was not recognized")
+	}
+}

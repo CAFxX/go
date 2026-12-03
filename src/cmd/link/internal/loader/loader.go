@@ -100,6 +100,14 @@ func (r *oReader) IsContentHashed(li uint32) bool {
 	return start <= li && li < end
 }
 
+// IsContentAddressable reports whether the symbol at local index li is stored
+// in either content-addressable definition range (short-hash or full-hash).
+func (r *oReader) IsContentAddressable(li uint32) bool {
+	start := uint32(r.ndef)
+	end := start + uint32(r.nhashed64def+r.nhasheddef)
+	return start <= li && li < end
+}
+
 // objSym represents a symbol in an object file. It is a tuple of
 // the object and the symbol's local index.
 // For external symbols, objidx is the index of l.extReader (extObj),
@@ -250,7 +258,8 @@ type Loader struct {
 	got           map[Sym]int32       // stores got for pe objects
 	dynid         map[Sym]int32       // stores Dynid for symbol
 	weakBinding   map[Sym]bool        // stores whether a symbol has a weak binding
-	contentHashed map[Sym]bool        // whether a symbol is a content hashed symbol, for external symbol only
+	contentHashed       map[Sym]bool // full-hash symbols, for external symbols only
+	contentAddressable  map[Sym]bool // short- or full-hash symbols, for external symbols only
 
 	relocVariant map[relocId]sym.RelocVariant // stores variant relocs
 
@@ -340,8 +349,9 @@ func NewLoader(flags uint32, reporter *ErrorReporter) *Loader {
 		attrCgoExportDynamic: make(map[Sym]struct{}),
 		attrCgoExportStatic:  make(map[Sym]struct{}),
 		deferReturnTramp:     make(map[Sym]bool),
-		contentHashed:        make(map[Sym]bool),
-		extStaticSyms:        make(map[nameVer]Sym),
+		contentHashed:       make(map[Sym]bool),
+		contentAddressable: make(map[Sym]bool),
+		extStaticSyms:       make(map[nameVer]Sym),
 		builtinSyms:          make([]Sym, nbuiltin),
 		flags:                flags,
 		errorReporter:        reporter,
@@ -832,6 +842,17 @@ func (l *Loader) IsContentHashed(i Sym) bool {
 	}
 	r, li := l.toLocal(i)
 	return r.IsContentHashed(li)
+}
+
+// IsContentAddressable reports whether the symbol is a compiler-emitted
+// content-addressable symbol, including both the short-hash and full-hash
+// object-file definition classes.
+func (l *Loader) IsContentAddressable(i Sym) bool {
+	if l.IsExternal(i) {
+		return l.contentAddressable[i]
+	}
+	r, li := l.toLocal(i)
+	return r.IsContentAddressable(li)
 }
 
 func (l *Loader) IsFileLocal(i Sym) bool {
@@ -2681,6 +2702,9 @@ func (l *Loader) cloneToExternal(symIdx Sym) *extSymPayload {
 	if r.IsContentHashed(li) {
 		l.contentHashed[symIdx] = true
 	}
+	if r.IsContentAddressable(li) {
+		l.contentAddressable[symIdx] = true
+	}
 
 	return pp
 }
@@ -2699,6 +2723,11 @@ func (l *Loader) CopySym(src, dst Sym) {
 		panic("src is not external") //l.cloneToExternal(src)
 	}
 	l.payloads[l.extIndex(dst)] = l.payloads[l.extIndex(src)]
+	if l.contentAddressable[src] {
+		l.contentAddressable[dst] = true
+	} else {
+		delete(l.contentAddressable, dst)
+	}
 	l.SetSymPkg(dst, l.SymPkg(src))
 	// TODO: other attributes?
 }
