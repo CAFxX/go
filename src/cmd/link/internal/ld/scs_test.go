@@ -344,3 +344,30 @@ func TestBuildSCSMatchesMarkerRelocationsAtOverlapBoundary(t *testing.T) {
 		t.Fatalf("different boundary markers were overlapped: data=%q offsets=%v relocs=%+v", got, offsets, relocs)
 	}
 }
+
+
+func TestIsSCSLinkerString(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{name: "package -X backing", want: false},
+		{name: "pkg.var.str", want: true},
+		{name: "go:link.thispluginpath", want: true},
+		{name: "go:link.thismodulename", want: true},
+		{name: "go:link.pkgname.0", want: true},
+		{name: "go:link.pkglinkhash.0", want: true},
+		{name: "go:link.libname.0", want: true},
+		{name: "go:link.linkhash.0", want: true},
+		{name: "go:link.abihashbytes", want: false},
+		{name: "go:link.pkghash.example", want: false},
+		{name: "not-a-string.strange", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isSCSLinkerString(tt.name); got != tt.want {
+				t.Fatalf("isSCSLinkerString(%q) = %v, want %v", tt.name, got, tt.want)
+			}
+		})
+	}
+}
