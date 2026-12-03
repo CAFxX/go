@@ -70,6 +70,13 @@ func (s shlibRelocs) Len() int           { return len(s) }
 func (s shlibRelocs) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
 func (s shlibRelocs) Less(i, j int) bool { return s[i].addr < s[j].addr }
 
+// packedDataLocation identifies an original symbol's location within a
+// linker-generated packed data blob.
+type packedDataLocation struct {
+	blob   loader.Sym
+	offset int64
+}
+
 // Link holds the context for writing object code from a compiler
 // or for reading that input into the linker.
 type Link struct {
@@ -114,11 +121,10 @@ type Link struct {
 	datap  []loader.Sym
 	dynexp []loader.Sym
 
-	// packedData is the emitted SCS blob; packedOffsets maps original
-	// read-only symbols to offsets within it. These are resolved in address()
-	// after packedData has been assigned its final virtual address.
-	packedData    loader.Sym
-	packedOffsets map[loader.Sym]int64
+	// packedOffsets maps original read-only symbols to their locations in
+	// linker-generated SCS blobs. These are resolved in address() after
+	// each blob has been assigned its final virtual address.
+	packedOffsets map[loader.Sym]packedDataLocation
 
 	// Elf symtab variables.
 	numelfsym int // starts at 0, 1 is reserved
