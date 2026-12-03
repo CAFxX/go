@@ -31,6 +31,7 @@ const scsPairBudget int64 = 64 << 20
 // temporary memory use must be bounded independently of the SCS search.
 const scsMaxPackSize int64 = 16 << 20
 const scsMaxItems = 1 << 16
+const scsMaxRelocs = 1 << 19
 
 // scsMaxPairwiseWindow bounds the number of nearby candidates considered
 // on either side of an item when building the overlap graph.
@@ -601,7 +602,17 @@ func (state *dodataState) makeSCSItem(s loader.Sym) (scsItem, bool) {
 	}
 	data := ldr.Data(s)
 	relocs := ldr.Relocs(s)
-	if int64(len(data)) > size || (len(data) == 0 && relocs.Count() == 0) {
+	if int64(len(data)) > size || (len(data) == 0 && relocs.Count() == 0) ||
+		relocs.Count() > scsMaxRelocs {
+		return scsItem{}, false
+	}
+	align := symalign(ldr, s)
+	if align < 1 {
+		align = 1
+	}
+	// A malformed or unusual object alignment must not cause an enormous
+	// padding allocation during materialization.
+	if int64(align) > scsMaxPackSize {
 		return scsItem{}, false
 	}
 	fullData := data
@@ -614,10 +625,7 @@ func (state *dodataState) makeSCSItem(s loader.Sym) (scsItem, bool) {
 		sym:   s,
 		name:  ldr.SymName(s),
 		data:  fullData,
-		align: symalign(ldr, s),
-	}
-	if item.align < 1 {
-		item.align = 1
+		align: align,
 	}
 	for i := 0; i < relocs.Count(); i++ {
 		r := relocs.At(i)
@@ -766,8 +774,9 @@ func (state *dodataState) packReadOnlyData() {
 	// can contain many individually-small symbols whose combined contents
 	// would be too expensive to snapshot for SCS.
 	var stringSize, relocSize, gcSize int64
+	var stringRelocs, relocRelocs, gcRelocs int
 	var stringTooLarge, relocTooLarge, gcTooLarge bool
-	addItem := func(items *[]scsItem, candidates map[loader.Sym]bool, s loader.Sym, total *int64, tooLarge *bool) (scsItem, bool) {
+	addItem := func(items *[]scsItem, candidates map[loader.Sym]bool, s loader.Sym, total *int64, totalRelocs *int, tooLarge *bool) (scsItem, bool) {
 		if *tooLarge {
 			return scsItem{}, false
 		}
@@ -783,11 +792,17 @@ func (state *dodataState) packReadOnlyData() {
 			*tooLarge = true
 			return scsItem{}, false
 		}
+		relocCount := ldr.Relocs(s).Count()
+		if relocCount > scsMaxRelocs-*totalRelocs {
+			*tooLarge = true
+			return scsItem{}, false
+		}
 		item, ok := state.makeSCSItem(s)
 		if !ok {
 			return scsItem{}, false
 		}
 		*total += int64(len(item.data))
+		*totalRelocs += len(item.relocs)
 		*items = append(*items, item)
 		candidates[s] = true
 		return item, true
@@ -801,16 +816,16 @@ func (state *dodataState) packReadOnlyData() {
 	relocCandidates := make(map[loader.Sym]bool)
 	for _, s := range state.data[sym.SGOSTRING] {
 		if s != stringCarrier && ldr.OuterSym(s) == stringCarrier {
-			addItem(&stringItems, stringCandidates, s, &stringSize, &stringTooLarge)
+			addItem(&stringItems, stringCandidates, s, &stringSize, &stringRelocs, &stringTooLarge)
 		}
 	}
 	for _, s := range state.data[sym.SRODATA] {
 		if ldr.OuterSym(s) == 0 && ldr.SubSym(s) == 0 &&
 			(ldr.IsFileLocal(s) || ldr.AttrLocal(s)) && !ldr.IsFromAssembly(s) {
 			if ldr.Relocs(s).Count() == 0 {
-				addItem(&stringItems, stringCandidates, s, &stringSize, &stringTooLarge)
+				addItem(&stringItems, stringCandidates, s, &stringSize, &stringRelocs, &stringTooLarge)
 			} else {
-				addItem(&relocItems, relocCandidates, s, &relocSize, &relocTooLarge)
+				addItem(&relocItems, relocCandidates, s, &relocSize, &relocRelocs, &relocTooLarge)
 			}
 		}
 	}
@@ -836,7 +851,7 @@ func (state *dodataState) packReadOnlyData() {
 	for _, s := range state.data[sym.SGCBITS] {
 		if gcCarrier != 0 && s != gcCarrier && ldr.OuterSym(s) == gcCarrier &&
 			!ldr.IsFromAssembly(s) && ldr.Relocs(s).Count() == 0 {
-			addItem(&gcItems, gcCandidates, s, &gcSize, &gcTooLarge)
+			addItem(&gcItems, gcCandidates, s, &gcSize, &gcRelocs, &gcTooLarge)
 		}
 	}
 	if !gcTooLarge && gcCarrier != 0 {
