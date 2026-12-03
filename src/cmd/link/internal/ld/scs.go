@@ -841,7 +841,7 @@ func (state *dodataState) packReadOnlyData() {
 		hasRelocs := ldr.Relocs(s).Count() != 0
 		// The compiler marks static composite initializers content-addressable.
 		// Private linker-generated string backing storage is also safe to pool.
-		if !ldr.IsContentHashed(s) && (hasRelocs || !isSCSLinkerString(ldr.SymName(s))) {
+		if !ldr.IsContentAddressable(s) && (hasRelocs || !isSCSLinkerString(ldr.SymName(s))) {
 			continue
 		}
 		if hasRelocs {
