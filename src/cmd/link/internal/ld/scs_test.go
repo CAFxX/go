@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"testing"
 
+	"cmd/internal/objabi"
 	"cmd/link/internal/loader"
+	"cmd/link/internal/sym"
 )
 
 func TestBuildSCSOverlapAndContainment(t *testing.T) {
@@ -198,5 +200,147 @@ func TestBuildSCSPreservesEmptyItems(t *testing.T) {
 	}
 	if offsets[loader.Sym(1)] != 0 {
 		t.Fatalf("empty item offset = %d, want 0", offsets[loader.Sym(1)])
+	}
+}
+
+
+func TestBuildSCSRelocationAwareOverlap(t *testing.T) {
+	items := []scsItem{
+		{
+			sym: loader.Sym(1), name: "left", data: []byte("AA??"), align: 1,
+			relocs: []scsReloc{{off: 2, size: 2, typ: objabi.R_ADDR, add: 8, sym: loader.Sym(9), weak: true, variant: sym.RV_POWER_LO}},
+		},
+		{
+			sym: loader.Sym(2), name: "right", data: []byte("??BB"), align: 1,
+			relocs: []scsReloc{{off: 0, size: 2, typ: objabi.R_ADDR, add: 8, sym: loader.Sym(9), weak: true, variant: sym.RV_POWER_LO}},
+		},
+	}
+	got, offsets, _, relocs := buildSCSWithRelocs(items)
+	if string(got) != "AA??BB" {
+		t.Fatalf("buildSCSWithRelocs() = %q, want %q", got, "AA??BB")
+	}
+	if offsets[loader.Sym(2)] != 2 {
+		t.Fatalf("right offset = %d, want 2", offsets[loader.Sym(2)])
+	}
+	if len(relocs) != 1 || relocs[0].off != 2 || relocs[0].sym != loader.Sym(9) ||
+		relocs[0].add != 8 || !relocs[0].weak || relocs[0].variant != sym.RV_POWER_LO {
+		t.Fatalf("packed relocations = %+v, want the original relocation metadata at offset 2", relocs)
+	}
+}
+
+func TestBuildSCSRejectsDifferentRelocationExpressions(t *testing.T) {
+	tests := []struct {
+		name string
+		a, b scsReloc
+	}{
+		{
+			name: "different target",
+			a:    scsReloc{off: 2, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(9)},
+			b:    scsReloc{off: 0, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(10)},
+		},
+		{
+			name: "different addend",
+			a:    scsReloc{off: 2, size: 2, typ: objabi.R_ADDR, add: 1, sym: loader.Sym(9)},
+			b:    scsReloc{off: 0, size: 2, typ: objabi.R_ADDR, add: 2, sym: loader.Sym(9)},
+		},
+		{
+			name: "different relocation type",
+			a:    scsReloc{off: 2, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(9)},
+			b:    scsReloc{off: 0, size: 2, typ: objabi.R_PCREL, sym: loader.Sym(9)},
+		},
+		{
+			name: "different width",
+			a:    scsReloc{off: 2, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(9)},
+			b:    scsReloc{off: 0, size: 1, typ: objabi.R_ADDR, sym: loader.Sym(9)},
+		},
+		{
+			name: "weak flag",
+			a:    scsReloc{off: 2, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(9)},
+			b:    scsReloc{off: 0, size: 2, typ: objabi.R_ADDR, weak: true, sym: loader.Sym(9)},
+		},
+		{
+			name: "relocation variant",
+			a:    scsReloc{off: 2, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(9), variant: sym.RelocVariant(1)},
+			b:    scsReloc{off: 0, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(9), variant: sym.RelocVariant(2)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			items := []scsItem{
+				{sym: loader.Sym(1), name: "left", data: []byte("AA??"), align: 1, relocs: []scsReloc{tt.a}},
+				{sym: loader.Sym(2), name: "right", data: []byte("??BB"), align: 1, relocs: []scsReloc{tt.b}},
+			}
+			got, offsets, _, relocs := buildSCSWithRelocs(items)
+			if len(got) != 8 || offsets[loader.Sym(2)] == 2 {
+				t.Fatalf("different relocation expressions were overlapped: data=%q offsets=%v", got, offsets)
+			}
+			if len(relocs) != 2 {
+				t.Fatalf("packed relocations = %d, want 2", len(relocs))
+			}
+		})
+	}
+}
+
+func TestBuildSCSRejectsPartialRelocationOverlap(t *testing.T) {
+	items := []scsItem{
+		{
+			sym: loader.Sym(1), name: "left", data: []byte("ABCD"), align: 1,
+			relocs: []scsReloc{{off: 1, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(9)}},
+		},
+		{
+			sym: loader.Sym(2), name: "right", data: []byte("CDXY"), align: 1,
+			relocs: []scsReloc{{off: 0, size: 1, typ: objabi.R_ADDR, sym: loader.Sym(9)}},
+		},
+	}
+	got, _, _, _ := buildSCSWithRelocs(items)
+	if len(got) != 8 {
+		t.Fatalf("partially overlapping relocation fields were combined: %q", got)
+	}
+}
+
+func TestBuildSCSRelocationAwareContainment(t *testing.T) {
+	base := []scsItem{
+		{
+			sym: loader.Sym(1), name: "container", data: []byte("AA??BB"), align: 1,
+			relocs: []scsReloc{{off: 2, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(9)}},
+		},
+		{
+			sym: loader.Sym(2), name: "contained", data: []byte("??"), align: 1,
+			relocs: []scsReloc{{off: 0, size: 2, typ: objabi.R_ADDR, sym: loader.Sym(9)}},
+		},
+	}
+	got, offsets, _, relocs := buildSCSWithRelocs(base)
+	if len(got) != 6 || offsets[loader.Sym(2)] != 2 || len(relocs) != 1 {
+		t.Fatalf("matching relocation containment failed: data=%q offsets=%v relocs=%+v", got, offsets, relocs)
+	}
+
+	base[1].relocs[0].sym = loader.Sym(10)
+	got, offsets, _, relocs = buildSCSWithRelocs(base)
+	if len(got) != 8 || offsets[loader.Sym(2)] == 2 || len(relocs) != 2 {
+		t.Fatalf("different relocation containment was accepted: data=%q offsets=%v relocs=%+v", got, offsets, relocs)
+	}
+}
+
+
+func TestBuildSCSMatchesMarkerRelocationsAtOverlapBoundary(t *testing.T) {
+	items := []scsItem{
+		{
+			sym: loader.Sym(1), name: "left", data: []byte("AB??"), align: 1,
+			relocs: []scsReloc{{off: 4, typ: objabi.R_USEFIELD, sym: loader.Sym(9)}},
+		},
+		{
+			sym: loader.Sym(2), name: "right", data: []byte("??CD"), align: 1,
+			relocs: []scsReloc{{off: 2, typ: objabi.R_USEFIELD, sym: loader.Sym(9)}},
+		},
+	}
+	got, offsets, _, relocs := buildSCSWithRelocs(items)
+	if string(got) != "AB??CD" || offsets[loader.Sym(2)] != 2 || len(relocs) != 1 {
+		t.Fatalf("matching boundary markers were not deduplicated: data=%q offsets=%v relocs=%+v", got, offsets, relocs)
+	}
+
+	items[1].relocs[0].sym = loader.Sym(10)
+	got, offsets, _, relocs = buildSCSWithRelocs(items)
+	if len(got) != 8 || offsets[loader.Sym(2)] == 2 || len(relocs) != 2 {
+		t.Fatalf("different boundary markers were overlapped: data=%q offsets=%v relocs=%+v", got, offsets, relocs)
 	}
 }
