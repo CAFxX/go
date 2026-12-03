@@ -100,17 +100,35 @@ func scsRelocsPositionIndependent(relocs []scsReloc) bool {
 	return true
 }
 
-// isSCSLinkerString identifies private string payloads synthesized by the
-// linker. Unlike arbitrary local SRODATA, these are consumed as string data,
-// so sharing identical or overlapping bytes does not merge addressable objects.
-func isSCSLinkerString(name string) bool {
-	return strings.HasSuffix(name, ".str") ||
-		name == "go:link.thispluginpath" ||
+// isSCSLinkerStringName identifies string payloads with reserved names
+// synthesized by the linker.
+func isSCSLinkerStringName(name string) bool {
+	return name == "go:link.thispluginpath" ||
 		name == "go:link.thismodulename" ||
 		strings.HasPrefix(name, "go:link.pkgname.") ||
 		strings.HasPrefix(name, "go:link.pkglinkhash.") ||
 		strings.HasPrefix(name, "go:link.libname.") ||
 		strings.HasPrefix(name, "go:link.linkhash.")
+}
+
+// isSCSLinkerString reports whether s is private string backing storage
+// synthesized by the linker. The -X form is identified by its backing-name
+// suffix and the actual Go string type of the corresponding variable.
+func (state *dodataState) isSCSLinkerString(s loader.Sym) bool {
+	ldr := state.ctxt.loader
+	name := ldr.SymName(s)
+	if isSCSLinkerStringName(name) {
+		return true
+	}
+	if !strings.HasSuffix(name, ".str") {
+		return false
+	}
+	variable := ldr.Lookup(strings.TrimSuffix(name, ".str"), 0)
+	if variable == 0 {
+		return false
+	}
+	goType := ldr.SymGoType(variable)
+	return goType != 0 && ldr.SymName(goType) == "type:string"
 }
 
 // isSCSArrayInitializer reports whether s is a compiler-marked, read-only
@@ -889,7 +907,7 @@ func (state *dodataState) packReadOnlyData() {
 		// Restrict this pool to arrays (including slice-literal backing stores);
 		// private linker-generated strings are admitted separately.
 		isArrayInit := ldr.IsContentAddressable(s) && state.isSCSArrayInitializer(s)
-		if !isArrayInit && (hasRelocs || !isSCSLinkerString(ldr.SymName(s))) {
+		if !isArrayInit && (hasRelocs || !state.isSCSLinkerString(s)) {
 			continue
 		}
 		if hasRelocs {
